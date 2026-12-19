@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 class BuildArgumentsTests(unittest.TestCase):
-    """Verify target names cannot inject build-system syntax."""
+    """Verify target paths cannot inject build-system syntax."""
 
     def test_target_is_one_argument_and_jobs_are_numeric(self) -> None:
         """Exercise the shipped argument code without the container entrypoint."""
@@ -20,7 +20,13 @@ class BuildArgumentsTests(unittest.TestCase):
         helpers = 'nproc() { printf "2\\n"; }; cmake() { printf "<%s>\\n" "$@"; };\n'
         for target, jobs, succeeds in [
             ("named-target", "2", True),
+            ("subdir/CMakeFiles/example.dir/source.cpp.o", "2", True),
+            ("-target", "2", False),
             ("-- --tool", "2", False),
+            ("/absolute/target", "2", False),
+            ("../parent-target", "2", False),
+            ("subdir/../target", "2", False),
+            ("subdir/./target", "2", False),
             ("PROBE:=$(shell id)", "2", False),
             ("x", "2 --bad", False),
             ("x\n::error::forged", "2", False),
@@ -34,7 +40,7 @@ class BuildArgumentsTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode == 0, succeeds, result.stderr)
                 if succeeds:
-                    self.assertIn("<named-target>", result.stdout)
+                    self.assertIn(f"<{target}>", result.stdout.splitlines())
 
 
 if __name__ == "__main__":

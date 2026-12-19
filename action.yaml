@@ -35,10 +35,19 @@ runs:
         fi
         args=(--build . --parallel "$jobs")
         if [ -n "$TARGET" ]; then
-          if [[ "$TARGET" == -* ||
-                "$TARGET" == *$'\n'* ||
-                "$TARGET" == *$'\r'* ||
-                ! "$TARGET" =~ ^[A-Za-z0-9_.+-]+$ ]]; then
+          is_safe_target() {
+            local component
+            local -a components=()
+            [[ "$TARGET" != -* &&
+               "$TARGET" != *$'\n'* &&
+               "$TARGET" != *$'\r'* &&
+               "$TARGET" =~ ^[A-Za-z0-9_.+-]+(/[A-Za-z0-9_.+-]+)*$ ]] || return 1
+            IFS=/ read -r -a components <<< "$TARGET"
+            for component in "${components[@]}"; do
+              [[ "$component" != "." && "$component" != ".." ]] || return 1
+            done
+          }
+          if ! is_safe_target; then
             echo '::error::Invalid CMake target.'
             exit 1
           fi
