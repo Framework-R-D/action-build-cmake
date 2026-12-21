@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
 
+permissions: {}
+
 jobs:
   slack-alert:
     runs-on: ubuntu-latest
@@ -23,50 +25,71 @@ jobs:
           ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
-          : "${SLACK_URL:?SLACK_WEBHOOK_URL is not configured}"
 
           # Rebase merges can name the merging user as committer. Check the PR record instead.
           # Event time is stable across runner delays and reruns. The 60-second tolerance
           # is best-effort correlation; an immediate rewind and restore can still match.
-          if [ "$FORCED_PUSH" != "true" ]; then
-            if PUSH_TIME=$(jq -nr --arg time "$PUSHED_AT" '
-              $time | if test("^[0-9]+$") then tonumber else fromdateiso8601 end
-            '); then
-              PR_PAGES=$(gh api --paginate --slurp "repos/${REPO_NAME}/commits/${PUSH_SHA}/pulls")
-              IS_PR_MERGE=$(jq -r \
-                --arg sha "$PUSH_SHA" \
-                --arg repo "$REPO_NAME" \
-                --argjson push_time "$PUSH_TIME" '
-                any(.[][];
-                  .merged_at != null and .merge_commit_sha == $sha and
-                  .base.ref == "main" and .base.repo.full_name == $repo and
-                  (
-                    ($push_time - (.merged_at | fromdateiso8601)) as $delta |
-                    $delta >= -60 and $delta <= 60
-                  )
+          NOTICE='Could not verify PR merge for push to main'
+          if [[ "$FORCED_PUSH" == true ]]; then
+            NOTICE='Forced push to main'
+            REASON='The push event reports a forced update.'
+          elif [[ "$FORCED_PUSH" != false || -z "$PUSH_SHA" || -z "$REPO_NAME" ]]; then
+            REASON='Required push metadata is missing or invalid.'
+          elif ! PUSH_TIME=$(jq -ner --arg time "$PUSHED_AT" '
+            $time | if test("^[0-9]+$") then tonumber else fromdateiso8601 end
+          ' 2>/dev/null); then
+            REASON='The push timestamp is missing or invalid.'
+          elif ! PR_PAGES=$(gh api --paginate --slurp "repos/${REPO_NAME}/commits/${PUSH_SHA}/pulls" 2>/dev/null); then
+            REASON='The GitHub PR lookup failed.'
+          elif ! IS_PR_MERGE=$(jq -ers \
+            --arg sha "$PUSH_SHA" --arg repo "$REPO_NAME" --argjson push_time "$PUSH_TIME" '
+              def valid_record:
+                type == "object" and has("merged_at") and
+                (.merged_at == null or (
+                  (.merged_at | type) == "string" and (.merged_at | fromdateiso8601 | type) == "number" and
+                  (.merge_commit_sha | type) == "string" and
+                  (.base.ref | type) == "string" and (.base.repo.full_name | type) == "string"
+                ));
+              # Validate every page before any() can short-circuit on a match.
+              if length != 1 or (.[0] | type) != "array" or
+                 (.[0] | all(.[]; type == "array" and all(.[]; valid_record)) | not)
+              then error("invalid PR lookup response")
+              elif any(.[0][][];
+                .merged_at != null and .merge_commit_sha == $sha and
+                .base.ref == "main" and .base.repo.full_name == $repo and (
+                  ($push_time - (.merged_at | fromdateiso8601)) as $delta |
+                  $delta >= -60 and $delta <= 60
                 )
-              ' <<< "$PR_PAGES")
-
-              if [ "$IS_PR_MERGE" = "true" ]; then
-                echo "Push matches a recent merged PR into main; no alert needed."
-                exit 0
-              fi
-            else
-              echo "::warning::Push timestamp is missing or invalid; sending an alert instead of suppressing it."
-            fi
+              ) then "match" else "no-match" end
+            ' <<< "$PR_PAGES" 2>/dev/null); then
+            REASON='The GitHub PR lookup returned invalid data.'
+          elif [[ "$IS_PR_MERGE" == match ]]; then
+            echo 'Push matches a recent merged PR into main; no alert needed.'
+            exit 0
+          else
+            NOTICE='No matching PR merge for push to main'
+            REASON='No recent merged PR matched the push SHA and target branch.'
           fi
 
+          echo "::warning::$NOTICE. $REASON"
+          : "${SLACK_URL:?SLACK_WEBHOOK_URL is not configured; required alert was not sent}"
           PAYLOAD=$(jq -n \
+            --arg notice "$NOTICE" \
+            --arg reason "$REASON" \
             --arg msg "$COMMIT_MSG" \
             --arg repo "$REPO_NAME" \
             --arg actor "$ACTOR" \
-            '{text: "⚠️ *Direct Push to Main Detected!*\n*Repo:* `\($repo)`\n*Actor:* `@\($actor)`\n*Commit:* `\($msg)`"}')
+            '{text: ("⚠️ *\($notice)*\n*Reason:* \($reason)" +
+              "\n*Repo:* `\($repo)`\n*Actor:* `@\($actor)`\n*Commit:* `\($msg)`")}')
 
-          SLACK_RESPONSE=$(curl --fail-with-body --silent --show-error -X POST \
-            -H 'Content-type: application/json' --data "$PAYLOAD" \
-            --write-out '\n%{http_code}' "$SLACK_URL")
-          SLACK_STATUS=${SLACK_RESPONSE##*$'\n'}
-          if [ "$SLACK_STATUS" != "200" ]; then
+          if SLACK_STATUS=$(curl --disable --globoff --silent --request POST --connect-timeout 10 --max-time 30 \
+            --header 'Content-type: application/json' --data "$PAYLOAD" --url "$SLACK_URL" \
+            --output /dev/null --write-out '%{http_code}' 2>/dev/null); then
+            if [[ "$SLACK_STATUS" == 200 ]]; then exit 0; fi
+            if [[ ! "$SLACK_STATUS" =~ ^[0-9]{3}$ ]]; then SLACK_STATUS=unknown; fi
             echo "::error::Slack webhook returned HTTP ${SLACK_STATUS}; expected HTTP 200."
-            exit 1
+          else
+            SLACK_EXIT=$?
+            echo "::error::Slack webhook delivery failed (curl exit ${SLACK_EXIT})."
           fi
+          exit 1
