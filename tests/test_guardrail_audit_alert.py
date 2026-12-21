@@ -50,18 +50,20 @@ class GuardrailAlertTests(unittest.TestCase):
             gh = temp_path / "gh"
             gh.write_text(
                 '#!/bin/sh\nprintf "%s" "$*" > "$GH_ARGS"\n'
-                'printf "%s" "$PR_PAGES"\nexit "$GH_EXIT"\n'
+                'printf "%s" "$PR_PAGES"\nprintf "%s" "$GH_ERROR" >&2\nexit "$GH_EXIT"\n'
             )
             gh.chmod(0o755)
             curl = temp_path / "curl"
             curl.write_text(
                 f"#!{sys.executable}\n"
                 "import json, os, sys\n"
-                'with open(os.environ["CURL_ARGS"], "w") as stream:\n'
+                'with open(os.environ["CURL_ARGS"], "x") as stream:\n'
                 "    json.dump(sys.argv[1:], stream)\n"
-                'print("ok")\n'
-                'if "--write-out" in sys.argv[1:]:\n'
+                'if "--output" not in sys.argv or sys.argv[sys.argv.index("--output") + 1] != os.devnull:\n'
+                '    print("private response body")\n'
+                'if "--write-out" in sys.argv:\n'
                 '    print(os.environ["HTTP_STATUS"])\n'
+                'print(os.environ["SLACK_URL"], file=sys.stderr)\n'
                 'sys.exit(int(os.environ["CURL_EXIT"]))\n'
             )
             curl.chmod(0o755)
@@ -74,6 +76,7 @@ class GuardrailAlertTests(unittest.TestCase):
                     "GH_ARGS": str(gh_args),
                     "CURL_ARGS": str(curl_args),
                     "GH_EXIT": "0",
+                    "GH_ERROR": "",
                     "CURL_EXIT": "0",
                     "HTTP_STATUS": "200",
                     "GH_TOKEN": "test-token",
@@ -155,6 +158,7 @@ class GuardrailAlertTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIsNotNone(curl)
         self.assertIsNone(gh)
+        self.assertIn("Forced push to main", result.stdout)
 
     def test_missing_or_invalid_event_time_alerts(self) -> None:
         """Unavailable correlation evidence must not suppress delivery."""
@@ -164,44 +168,113 @@ class GuardrailAlertTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0)
                 self.assertIsNotNone(curl)
                 self.assertIsNone(gh)
-                self.assertIn("::warning::", result.stdout)
+                self.assertIn("The push timestamp is missing or invalid.", result.stdout)
 
-    def test_missing_webhook_fails_even_for_pr_merge(self) -> None:
-        """Detect configuration errors before the successful-merge early exit."""
-        result, curl, gh = self.run_script(SLACK_URL="")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("SLACK_WEBHOOK_URL is not configured", result.stderr)
-        self.assertIsNone(curl)
-        self.assertIsNone(gh)
-
-    def test_lookup_errors_fail(self) -> None:
-        """API and malformed-response failures remain visible workflow failures."""
-        for overrides in [{"GH_EXIT": "1"}, {"PR_PAGES": "invalid"}]:
-            with self.subTest(overrides=overrides):
-                result, curl, _ = self.run_script(**overrides)
-                self.assertNotEqual(result.returncode, 0)
+    def test_verified_merges_do_not_require_webhook(self) -> None:
+        """Only positive correlation exempts a push, independent of actor."""
+        for actor in ["maintainer", "dependabot[bot]"]:
+            with self.subTest(actor=actor):
+                result, curl, gh = self.run_script(SLACK_URL="", ACTOR=actor)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("no alert needed", result.stdout)
                 self.assertIsNone(curl)
+                self.assertIsNotNone(gh)
+
+    def test_required_alert_fails_without_webhook(self) -> None:
+        """Forced, unmatched and unverifiable pushes have no bot exemption."""
+        for overrides, notice in [
+            ({"FORCED_PUSH": "true"}, "Forced push to main"),
+            ({"PR_PAGES": "[[]]"}, "No matching PR merge for push to main"),
+            ({"GH_EXIT": "1"}, "Could not verify PR merge for push to main"),
+        ]:
+            with self.subTest(overrides=overrides):
+                result, curl, gh = self.run_script(
+                    SLACK_URL="", ACTOR="dependabot[bot]", **overrides
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("required alert was not sent", result.stderr)
+                self.assertIn(notice, result.stdout)
+                self.assertIsNone(curl)
+                self.assertEqual(gh is None, overrides.get("FORCED_PUSH") == "true")
+
+    def test_missing_push_metadata_alerts_without_lookup(self) -> None:
+        """A missing force flag or push identity must not earn an exemption."""
+        for overrides in [{"FORCED_PUSH": ""}, {"PUSH_SHA": ""}, {"REPO_NAME": ""}]:
+            with self.subTest(overrides=overrides):
+                result, curl, gh = self.run_script(**overrides)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIsNotNone(curl)
+                self.assertIsNone(gh)
+                self.assertIn("Required push metadata is missing or invalid.", result.stdout)
+
+    def test_lookup_errors_attempt_notification(self) -> None:
+        """A failed or malformed lookup never gets reported as a proven direct push."""
+        malformed = merged_pr(merged_at="invalid")
+        invalid = [
+            "",
+            "invalid",
+            "{}",
+            "[{}]",
+            "[[{}]]",
+            "[] []",
+            json.dumps([[malformed]]),
+            json.dumps([[malformed], [merged_pr()]]),
+            json.dumps([[merged_pr()], [malformed]]),
+        ]
+        for overrides, reason in [
+            ({"GH_EXIT": "1"}, "The GitHub PR lookup failed."),
+            *(
+                ({"PR_PAGES": body}, "The GitHub PR lookup returned invalid data.")
+                for body in invalid
+            ),
+        ]:
+            with self.subTest(overrides=overrides):
+                result, curl, gh = self.run_script(GH_ERROR="private API text", **overrides)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIsNotNone(gh)
+                assert curl is not None
+                notice = json.loads(curl[curl.index("--data") + 1])["text"]
+                self.assertIn("Could not verify PR merge for push to main", notice)
+                self.assertIn(reason, notice)
+                self.assertNotIn("private API text", result.stdout + result.stderr)
 
     def test_slack_requires_http_200(self) -> None:
         """Reject redirects, unexpected successful statuses, and delivery failures."""
-        for status, exit_code in [
-            ("200", "0"),
-            ("204", "0"),
-            ("301", "0"),
-            ("302", "0"),
-            ("307", "0"),
-            ("308", "0"),
-            ("400", "22"),
-            ("000", "7"),
+        for status, exit_code, error in [
+            ("200", "0", None),
+            ("204", "0", "HTTP 204"),
+            ("301", "0", "HTTP 301"),
+            ("302", "0", "HTTP 302"),
+            ("307", "0", "HTTP 307"),
+            ("308", "0", "HTTP 308"),
+            ("400", "0", "HTTP 400"),
+            ("000", "7", "curl exit 7"),
+            ("200", "28", "curl exit 28"),
+            ("private status text", "0", "HTTP unknown"),
         ]:
-            with self.subTest(status=status):
+            with self.subTest(status=status, exit_code=exit_code):
                 result, curl, _ = self.run_script(
                     "[[]]",
                     HTTP_STATUS=status,
                     CURL_EXIT=exit_code,
                 )
-                self.assertEqual(result.returncode == 0, status == "200")
-                self.assertIsNotNone(curl)
+                self.assertEqual(result.returncode == 0, error is None, result.stdout)
+                if error is not None:
+                    self.assertIn(error, result.stdout)
+                for private in [
+                    "https://example.invalid",
+                    "private response body",
+                    "private status text",
+                ]:
+                    self.assertNotIn(private, result.stdout + result.stderr)
+                assert curl is not None
+                self.assertEqual(curl[0], "--disable")
+                self.assertEqual(curl[curl.index("--request") + 1], "POST")
+                self.assertEqual(curl[curl.index("--connect-timeout") + 1], "10")
+                self.assertEqual(curl[curl.index("--max-time") + 1], "30")
+                self.assertEqual(curl[curl.index("--output") + 1], os.devnull)
+                self.assertEqual(curl.count("https://example.invalid"), 1)
+                self.assertNotIn("--retry", curl)
 
     def test_payload_escapes_untrusted_values(self) -> None:
         """Messages and actor names stay data rather than executable shell input."""
@@ -215,6 +288,7 @@ class GuardrailAlertTests(unittest.TestCase):
         self.assertIsNotNone(curl)
         assert curl is not None
         payload = json.loads(curl[curl.index("--data") + 1])
+        self.assertIn("No matching PR merge for push to main", payload["text"])
         self.assertIn(message, payload["text"])
         self.assertIn('actor"\\\n', payload["text"])
         self.assertNotIn("--location", curl)
@@ -224,6 +298,7 @@ class GuardrailAlertTests(unittest.TestCase):
         content = WORKFLOW.read_text()
         self.assertIn("PUSHED_AT: ${{ github.event.repository.pushed_at }}", content)
         self.assertNotIn("github.run_started_at", content)
+        self.assertIn("\npermissions: {}\n", content)
         self.assertIn("pull-requests: read", content)
 
 
